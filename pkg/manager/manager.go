@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
@@ -167,6 +168,7 @@ func NewJobManager(
 	dpcrCoreClient *typedcorev1.CoreV1Client,
 	gcpAccessManager *GCPAccessManager,
 	orgDataService OrgDataService,
+	httpClient *http.Client,
 ) *jobManager {
 	m := &jobManager{
 		requests:         make(map[string]*JobRequest),
@@ -206,6 +208,7 @@ func NewJobManager(
 		dpcrNamespaceClient:      dpcrNamespaceClient,
 		gcpAccessManager:         gcpAccessManager,
 		orgDataService:           orgDataService,
+		httpClient:               httpClient,
 	}
 	m.muJob.running = make(map[string]struct{})
 	initializeErrorMetrics(m.errorMetric)
@@ -1597,15 +1600,15 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 		}
 
 		currentReleasePrefix := fmt.Sprintf("%d.%d", CurrentRelease.Major, CurrentRelease.Minor)
-		if m := reMajorMinorVersion.FindStringSubmatch(unresolved); m != nil {
-			if tag := findNewestImageSpecTagWithStream(is, fmt.Sprintf("%s.0-0.nightly%s", unresolved, archSuffix)); tag != nil {
+		if match := reMajorMinorVersion.FindStringSubmatch(unresolved); match != nil {
+			if tag := m.findNewestImageSpecTagWithStream(is, fmt.Sprintf("%s.0-0.nightly%s", unresolved, archSuffix), architecture); tag != nil {
 				klog.Infof("Resolved major.minor %s to nightly tag %s", imageOrVersion, tag.Name)
 				installSpec := pullSpecForTagRef(tag, ns, isName)
 				runSpec := ""
 				if architecture == "amd64" || architecture == "multi" {
 					runSpec = installSpec
 				} else {
-					runTag := findNewestImageSpecTagWithStream(amd64IS, fmt.Sprintf("%s.0-0.nightly", unresolved))
+					runTag := m.findNewestImageSpecTagWithStream(amd64IS, fmt.Sprintf("%s.0-0.nightly", unresolved), "amd64")
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 %s.0-0.nightly release is available to use as the %s test runner image", unresolved, architecture)
 					}
@@ -1613,14 +1616,14 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 				}
 				return installSpec, tag.Name, runSpec, nil
 			}
-			if tag := findNewestImageSpecTagWithStream(is, fmt.Sprintf("%s.0-0.ci%s", unresolved, archSuffix)); tag != nil {
+			if tag := m.findNewestImageSpecTagWithStream(is, fmt.Sprintf("%s.0-0.ci%s", unresolved, archSuffix), architecture); tag != nil {
 				klog.Infof("Resolved major.minor %s to ci tag %s", imageOrVersion, tag.Name)
 				installSpec := pullSpecForTagRef(tag, ns, isName)
 				runSpec := ""
 				if architecture == "amd64" || architecture == "multi" {
 					runSpec = installSpec
 				} else {
-					runTag := findNewestImageSpecTagWithStream(amd64IS, fmt.Sprintf("%s.0-0.ci", unresolved))
+					runTag := m.findNewestImageSpecTagWithStream(amd64IS, fmt.Sprintf("%s.0-0.ci", unresolved), "amd64")
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 %s.0-0.ci release is available to use as the %s test runner image", unresolved, architecture)
 					}
@@ -1628,7 +1631,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 				}
 				return installSpec, tag.Name, runSpec, nil
 			}
-			if tag := findNewestStableImageSpecTagBySemanticMajor(is, unresolved, architecture); tag != nil {
+			if tag := m.findNewestStableImageSpecTagBySemanticMajor(is, unresolved, architecture); tag != nil {
 				klog.Infof("Resolved major.minor %s to semver tag %s", imageOrVersion, tag.Name)
 				installSpec := pullSpecForTagRef(tag, ns, isName)
 				runSpec := ""
@@ -1637,7 +1640,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 				} else {
 					// stable releases are named "<major>-stable" rather than the bare major.minor,
 					// so resolve the amd64 companion the same way we resolved the arch-specific tag above
-					runTag := findNewestStableImageSpecTagBySemanticMajor(amd64IS, unresolved, "amd64")
+					runTag := m.findNewestStableImageSpecTagBySemanticMajor(amd64IS, unresolved, "amd64")
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no amd64 stable release matching %q is available to use as the %s test runner image", unresolved, architecture)
 					}
@@ -1678,7 +1681,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 					if err != nil {
 						return "", "", "", fmt.Errorf("failed to identify semver for image %s: %w", tag.Image, err)
 					}
-					runTag := findNewestImageSpecTagWithStream(amd64IS, fmt.Sprintf("%d.%d.0-0.nightly", ver.Major, ver.Minor))
+					runTag := m.findNewestImageSpecTagWithStream(amd64IS, fmt.Sprintf("%d.%d.0-0.nightly", ver.Major, ver.Minor), "amd64")
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 %d.%d.0-0.nightly release is available to use as the %s test runner image", ver.Major, ver.Minor, architecture)
 					}
@@ -1700,7 +1703,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 			return installSpec, name, runSpec, nil
 		}
 
-		if tag := findNewestImageSpecTagWithStream(is, unresolved); tag != nil {
+		if tag := m.findNewestImageSpecTagWithStream(is, unresolved, architecture); tag != nil {
 			klog.Infof("Resolved %s to tag %s", imageOrVersion, tag.Name)
 			// identify nightly stream for runspec if not amd64
 			installSpec := pullSpecForTagRef(tag, ns, isName)
@@ -1715,13 +1718,13 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 					if err != nil {
 						return "", "", "", fmt.Errorf("failed to identify semver for image %s: %w", tag.Name, err)
 					}
-					runTag := findNewestImageSpecTagWithStream(amd64IS, fmt.Sprintf("%d.%d.0-0.nightly", ver.Major, ver.Minor))
+					runTag := m.findNewestImageSpecTagWithStream(amd64IS, fmt.Sprintf("%d.%d.0-0.nightly", ver.Major, ver.Minor), "amd64")
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 %d.%d.0-0.nightly release is available to use as the %s test runner image", ver.Major, ver.Minor, architecture)
 					}
 					runSpec = pullSpecForTagRef(runTag, "ocp", "release")
 				} else {
-					runTag := findNewestImageSpecTagWithStream(amd64IS, unresolved)
+					runTag := m.findNewestImageSpecTagWithStream(amd64IS, unresolved, "amd64")
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 release matching %q is available to use as the %s test runner image", unresolved, architecture)
 					}
@@ -1757,7 +1760,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 	return "", "", "", errMsg
 }
 
-func findNewestStableImageSpecTagBySemanticMajor(is *imagev1.ImageStream, majorMinor, architecture string) *imagev1.TagReference {
+func (m *jobManager) findNewestStableImageSpecTagBySemanticMajor(is *imagev1.ImageStream, majorMinor, architecture string) *imagev1.TagReference {
 	base, err := semver.ParseTolerant(majorMinor)
 	if err != nil {
 		return nil
@@ -1769,12 +1772,19 @@ func findNewestStableImageSpecTagBySemanticMajor(is *imagev1.ImageStream, majorM
 	case "multi":
 		archSuffix = "-multi"
 	}
+	streamName := fmt.Sprintf("%d-stable%s", base.Major, archSuffix)
+	accepted, err := m.fetchAcceptedReleases(architecture)
+	if err != nil {
+		klog.Warningf("Failed to fetch accepted releases for %s: %v", architecture, err)
+		return nil
+	}
+	tags, ok := accepted[streamName]
+	if !ok || len(tags) == 0 {
+		return nil
+	}
 	var candidates semver.Versions
-	for _, tag := range is.Spec.Tags {
-		if tag.Annotations["release.openshift.io/name"] != fmt.Sprintf("%d-stable%s", base.Major, archSuffix) {
-			continue
-		}
-		v, err := semver.ParseTolerant(tag.Name)
+	for _, tagName := range tags {
+		v, err := semver.ParseTolerant(tagName)
 		if err != nil {
 			continue
 		}
@@ -1788,29 +1798,44 @@ func findNewestStableImageSpecTagBySemanticMajor(is *imagev1.ImageStream, majorM
 	}
 	sort.Sort(candidates)
 	tagName := candidates[len(candidates)-1].String()
-	for i, tag := range is.Spec.Tags {
-		if tag.Name == tagName {
-			return &is.Spec.Tags[i]
-		}
-	}
-	return nil
+	return findSpecTagByName(is, tagName)
 }
 
-func findNewestImageSpecTagWithStream(is *imagev1.ImageStream, name string) *imagev1.TagReference {
-	var newest *imagev1.TagReference
-	for i := range is.Spec.Tags {
-		tag := &is.Spec.Tags[i]
-		if tag.Annotations["release.openshift.io/phase"] != "Accepted" {
-			continue
-		}
-		if tag.Annotations["release.openshift.io/name"] != name {
-			continue
-		}
-		if newest == nil || newest.Annotations["release.openshift.io/creationTimestamp"] < tag.Annotations["release.openshift.io/creationTimestamp"] {
-			newest = tag
-		}
+func (m *jobManager) findNewestImageSpecTagWithStream(is *imagev1.ImageStream, name, architecture string) *imagev1.TagReference {
+	accepted, err := m.fetchAcceptedReleases(architecture)
+	if err != nil {
+		klog.Warningf("Failed to fetch accepted releases for %s: %v", architecture, err)
+		return nil
 	}
-	return newest
+	tags, ok := accepted[name]
+	if !ok || len(tags) == 0 {
+		return nil
+	}
+	// tags are sorted newest-first by the release-controller API
+	return findSpecTagByName(is, tags[0])
+}
+
+// fetchAcceptedReleases queries the release-controller API and returns accepted
+// tags grouped by stream name, newest first.
+func (m *jobManager) fetchAcceptedReleases(architecture string) (map[string][]string, error) {
+	url := fmt.Sprintf("https://%s.ocp.releases.ci.openshift.org/api/v1/releasestreams/accepted", architecture)
+	resp, err := m.httpClient.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			klog.Errorf("Failed to close response body for fetchAcceptedReleases: %v", closeErr)
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, url)
+	}
+	var accepted map[string][]string
+	if err := json.NewDecoder(resp.Body).Decode(&accepted); err != nil {
+		return nil, err
+	}
+	return accepted, nil
 }
 
 func findImageStatusTag(is *imagev1.ImageStream, name string) (*imagev1.TagEvent, string) {
