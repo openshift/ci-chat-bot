@@ -1791,6 +1791,9 @@ func (m *jobManager) findNewestStableImageSpecTagBySemanticMajor(is *imagev1.Ima
 		if v.Major != base.Major || v.Minor != base.Minor {
 			continue
 		}
+		if findSpecTagByName(is, tagName) == nil {
+			continue
+		}
 		candidates = append(candidates, v)
 	}
 	if len(candidates) == 0 {
@@ -1812,7 +1815,12 @@ func (m *jobManager) findNewestImageSpecTagWithStream(is *imagev1.ImageStream, n
 		return nil
 	}
 	// tags are sorted newest-first by the release-controller API
-	return findSpecTagByName(is, tags[0])
+	for _, tagName := range tags {
+		if tag := findSpecTagByName(is, tagName); tag != nil {
+			return tag
+		}
+	}
+	return nil
 }
 
 // fetchAcceptedReleases queries the release-controller API and returns accepted
