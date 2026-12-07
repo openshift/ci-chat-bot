@@ -1,9 +1,17 @@
 package manager
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	imagev1 "github.com/openshift/api/image/v1"
+	imageclientset "github.com/openshift/client-go/image/clientset/versioned"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 )
 
 func TestDefaultMceUserConfigDuration(t *testing.T) {
@@ -368,6 +376,91 @@ func TestResolveToJobRejectsBuildWithBundle(t *testing.T) {
 			}
 			if tt.wantBundleInErr && !strings.Contains(err.Error(), tt.bundle) {
 				t.Fatalf("expected bundle name in error, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestResolveImageOrVersionArm64Companion(t *testing.T) {
+	imageStreams := map[string]*imagev1.ImageStream{
+		"/apis/image.openshift.io/v1/namespaces/ocp-arm64/imagestreams/release-5-arm64": {
+			TypeMeta:   metav1.TypeMeta{Kind: "ImageStream", APIVersion: "image.openshift.io/v1"},
+			ObjectMeta: metav1.ObjectMeta{Name: "release-5-arm64", Namespace: "ocp-arm64"},
+			Spec: imagev1.ImageStreamSpec{Tags: []imagev1.TagReference{
+				{
+					Name: "5.1.0-0.nightly-arm64-2026-01-01-000000",
+					Annotations: map[string]string{
+						"release.openshift.io/name":  "5.1.0-0.nightly-arm64",
+						"release.openshift.io/phase": "Accepted",
+					},
+				},
+				{Name: "5"},
+			}},
+		},
+		"/apis/image.openshift.io/v1/namespaces/ocp/imagestreams/release-5": {
+			TypeMeta:   metav1.TypeMeta{Kind: "ImageStream", APIVersion: "image.openshift.io/v1"},
+			ObjectMeta: metav1.ObjectMeta{Name: "release-5", Namespace: "ocp"},
+			Spec: imagev1.ImageStreamSpec{Tags: []imagev1.TagReference{
+				{
+					Name: "5.1.0-0.nightly-2026-01-01-000000",
+					Annotations: map[string]string{
+						"release.openshift.io/name":  "5.1.0-0.nightly",
+						"release.openshift.io/phase": "Accepted",
+					},
+				},
+				{Name: "5"},
+			}},
+		},
+	}
+	imageServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		is, ok := imageStreams[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(is)
+	}))
+	t.Cleanup(imageServer.Close)
+	imageClient, err := imageclientset.NewForConfig(&rest.Config{Host: imageServer.URL})
+	if err != nil {
+		t.Fatalf("unable to create image client: %v", err)
+	}
+	m := &jobManager{imageClient: imageClient}
+
+	tests := []struct {
+		input           string
+		expectedImage   string
+		expectedVersion string
+		expectedRun     string
+	}{
+		{
+			input:           "5",
+			expectedImage:   "registry.ci.openshift.org/ocp-arm64/release-5-arm64:5",
+			expectedVersion: "5",
+			expectedRun:     "registry.ci.openshift.org/ocp/release-5:5",
+		},
+		{
+			input:           "5.1",
+			expectedImage:   "registry.ci.openshift.org/ocp-arm64/release-5-arm64:5.1.0-0.nightly-arm64-2026-01-01-000000",
+			expectedVersion: "5.1.0-0.nightly-arm64-2026-01-01-000000",
+			expectedRun:     "registry.ci.openshift.org/ocp/release-5:5.1.0-0.nightly-2026-01-01-000000",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			image, version, runImage, err := m.ResolveImageOrVersion(tt.input, "", "arm64")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if image != tt.expectedImage {
+				t.Errorf("image = %q, want %q", image, tt.expectedImage)
+			}
+			if version != tt.expectedVersion {
+				t.Errorf("version = %q, want %q", version, tt.expectedVersion)
+			}
+			if runImage != tt.expectedRun {
+				t.Errorf("runImage = %q, want %q", runImage, tt.expectedRun)
 			}
 		})
 	}
