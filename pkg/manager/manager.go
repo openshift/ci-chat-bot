@@ -1583,6 +1583,9 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 		ns := nsAndStream.Namespace
 		isName := nsAndStream.Imagestream
 		archSuffix := nsAndStream.ArchSuffix
+		// The amd64 companion lives in the same-named stream in the ocp namespace,
+		// e.g. release-5-arm64 -> release-5 and release-arm64 -> release.
+		amd64ISName := strings.TrimSuffix(isName, archSuffix)
 		is, err := m.imageClient.ImageV1().ImageStreams(ns).Get(context.TODO(), isName, metav1.GetOptions{})
 		if err != nil {
 			continue
@@ -1590,7 +1593,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 
 		var amd64IS *imagev1.ImageStream
 		if architecture != "amd64" && architecture != "multi" {
-			amd64IS, err = m.imageClient.ImageV1().ImageStreams("ocp").Get(context.TODO(), strings.TrimSuffix(isName, archSuffix), metav1.GetOptions{})
+			amd64IS, err = m.imageClient.ImageV1().ImageStreams("ocp").Get(context.TODO(), amd64ISName, metav1.GetOptions{})
 			if err != nil {
 				return "", "", "", fmt.Errorf("failed to get ocp release imagstream: %w", err)
 			}
@@ -1609,7 +1612,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 %s.0-0.nightly release is available to use as the %s test runner image", unresolved, architecture)
 					}
-					runSpec = pullSpecForTagRef(runTag, "ocp", "release")
+					runSpec = pullSpecForTagRef(runTag, "ocp", amd64ISName)
 				}
 				return installSpec, tag.Name, runSpec, nil
 			}
@@ -1624,7 +1627,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 %s.0-0.ci release is available to use as the %s test runner image", unresolved, architecture)
 					}
-					runSpec = pullSpecForTagRef(runTag, "ocp", "release")
+					runSpec = pullSpecForTagRef(runTag, "ocp", amd64ISName)
 				}
 				return installSpec, tag.Name, runSpec, nil
 			}
@@ -1641,7 +1644,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no amd64 stable release matching %q is available to use as the %s test runner image", unresolved, architecture)
 					}
-					runSpec = pullSpecForTagRef(runTag, "ocp", "release")
+					runSpec = pullSpecForTagRef(runTag, "ocp", amd64ISName)
 				}
 				return installSpec, tag.Name, runSpec, nil
 			}
@@ -1682,7 +1685,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 %d.%d.0-0.nightly release is available to use as the %s test runner image", ver.Major, ver.Minor, architecture)
 					}
-					runSpec = pullSpecForTagRef(runTag, "ocp", "release")
+					runSpec = pullSpecForTagRef(runTag, "ocp", amd64ISName)
 				} else {
 					runTag, _ := findImageStatusTag(amd64IS, unresolved)
 					if runTag == nil {
@@ -1693,7 +1696,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 					if len(runTag.Image) == 0 {
 						runSpec = runTag.DockerImageReference
 					} else {
-						runSpec = buildPullSpec("ocp", runTag.Image, "release")
+						runSpec = buildPullSpec("ocp", runTag.Image, amd64ISName)
 					}
 				}
 			}
@@ -1719,13 +1722,13 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 %d.%d.0-0.nightly release is available to use as the %s test runner image", ver.Major, ver.Minor, architecture)
 					}
-					runSpec = pullSpecForTagRef(runTag, "ocp", "release")
+					runSpec = pullSpecForTagRef(runTag, "ocp", amd64ISName)
 				} else {
 					runTag := findNewestImageSpecTagWithStream(amd64IS, unresolved)
 					if runTag == nil {
 						return "", "", "", fmt.Errorf("no accepted amd64 release matching %q is available to use as the %s test runner image", unresolved, architecture)
 					}
-					runSpec = pullSpecForTagRef(runTag, "ocp", "release")
+					runSpec = pullSpecForTagRef(runTag, "ocp", amd64ISName)
 				}
 			}
 			return installSpec, tag.Name, runSpec, nil
@@ -1744,7 +1747,7 @@ func (m *jobManager) ResolveImageOrVersion(imageOrVersion, defaultImageOrVersion
 					// farm, so error out rather than reusing it as the runner image
 					return "", "", "", fmt.Errorf("no amd64 release matching %q is available to use as the %s test runner image", unresolved, architecture)
 				}
-				runSpec = pullSpecForTagRef(runTag, "ocp", "release")
+				runSpec = pullSpecForTagRef(runTag, "ocp", amd64ISName)
 			}
 			return installSpec, tag.Name, runSpec, nil
 		}
