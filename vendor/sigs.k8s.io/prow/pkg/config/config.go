@@ -93,6 +93,7 @@ const (
 
 var DefaultDiffOpts []cmp.Option = []cmp.Option{
 	cmpopts.IgnoreFields(TideBranchMergeType{}, "Regexpr"),
+	cmpopts.IgnoreFields(TideGitHubConfig{}, "resolvedQueries"),
 	cmpopts.IgnoreUnexported(Gerrit{}),
 }
 
@@ -1891,7 +1892,7 @@ func loadConfig(prowConfig string, jobConfigs []string, additionalProwConfigDirs
 
 			fileStart := time.Now()
 			var cfg ProwConfig
-			if err := yamlToConfig(path, &cfg); err != nil {
+			if err := yamlToConfig(path, &cfg, yamlOpts...); err != nil {
 				errs = append(errs, err)
 				return nil
 			}
@@ -1926,7 +1927,7 @@ func loadConfig(prowConfig string, jobConfigs []string, additionalProwConfigDirs
 	}
 
 	nc.AllRepos = sets.Set[string]{}
-	for _, query := range nc.Tide.Queries {
+	for _, query := range nc.Tide.ResolvedQueries() {
 		for _, repo := range query.Repos {
 			nc.AllRepos.Insert(repo)
 		}
@@ -1937,10 +1938,10 @@ func loadConfig(prowConfig string, jobConfigs []string, additionalProwConfigDirs
 	nc.ProwYAMLGetter = prowYAMLGetter
 	nc.ProwYAMLGetterWithDefaults = prowYAMLGetterWithDefaults
 
-	if deduplicatedTideQueries, err := nc.deduplicateTideQueries(nc.Tide.Queries); err != nil {
+	if deduplicatedTideQueries, err := nc.deduplicateTideQueries(nc.Tide.ResolvedQueries()); err != nil {
 		logrus.WithError(err).Error("failed to deduplicate tide queriees")
 	} else {
-		nc.Tide.Queries = deduplicatedTideQueries
+		nc.Tide.resolvedQueries = deduplicatedTideQueries
 	}
 
 	if nc.InRepoConfig.AllowedClusters == nil {
@@ -2060,6 +2061,8 @@ func (c *Config) mergeJobConfig(jc JobConfig) error {
 		PresubmitsStatic:  c.PresubmitsStatic,
 		Periodics:         c.Periodics,
 		PostsubmitsStatic: c.PostsubmitsStatic,
+		DecorateAllJobs:   c.DecorateAllJobs,
+		ProwIgnored:       c.ProwIgnored,
 	}, jc)
 	if err != nil {
 		return err
@@ -2068,15 +2071,15 @@ func (c *Config) mergeJobConfig(jc JobConfig) error {
 	c.PresubmitsStatic = m.PresubmitsStatic
 	c.Periodics = m.Periodics
 	c.PostsubmitsStatic = m.PostsubmitsStatic
+	c.DecorateAllJobs = m.DecorateAllJobs
+	c.ProwIgnored = m.ProwIgnored
 	return nil
 }
 
-// mergeJobConfigs merges two JobConfig together.
-// It will try to merge:
-//   - Presubmits
-//   - Postsubmits
-//   - Periodics
-//   - Presets
+// mergeJobConfigs combines jobs and presets and rejects duplicate preset labels.
+// Any input can enable decoration by default for the combined config. Ignored
+// metadata is opaque and may differ between inputs, in which case the first
+// value is kept.
 func mergeJobConfigs(a, b JobConfig) (JobConfig, error) {
 	// Merge everything.
 	// *** Presets ***
@@ -2110,6 +2113,12 @@ func mergeJobConfigs(a, b JobConfig) (JobConfig, error) {
 	maps.Copy(c.PostsubmitsStatic, a.PostsubmitsStatic)
 	for repo, jobs := range b.PostsubmitsStatic {
 		c.PostsubmitsStatic[repo] = append(c.PostsubmitsStatic[repo], jobs...)
+	}
+
+	c.DecorateAllJobs = a.DecorateAllJobs || b.DecorateAllJobs
+	c.ProwIgnored = a.ProwIgnored
+	if c.ProwIgnored == nil {
+		c.ProwIgnored = b.ProwIgnored
 	}
 	return c, nil
 }
@@ -2839,10 +2848,8 @@ func parseProwConfig(c *Config) error {
 		c.Tide.MergeTemplate[name] = templates
 	}
 
-	for i, tq := range c.Tide.Queries {
-		if err := tq.Validate(); err != nil {
-			return fmt.Errorf("tide query (index %d) is invalid: %w", i, err)
-		}
+	if err := c.Tide.resolveQueries(); err != nil {
+		return err
 	}
 
 	for key, policy := range c.Tide.GitHubMergeBlocksPolicyMap {
@@ -3023,9 +3030,14 @@ func validateDecoration(container v1.Container, config *prowapi.DecorationConfig
 }
 
 func resolvePresets(name string, labels map[string]string, spec *v1.PodSpec, presets []Preset) error {
+	if spec == nil {
+		return nil
+	}
+	job := spec.DeepCopy()
+	log := logrus.WithField("job", name)
 	for _, preset := range presets {
-		if spec != nil && presetMatches(preset, labels) {
-			if err := applyPresetWithIncludes(preset, presets, spec, nil); err != nil {
+		if presetMatches(preset, labels) {
+			if err := applyPresetWithIncludes(preset, presets, spec, job, log, nil); err != nil {
 				return fmt.Errorf("job %s failed to merge presets for podspec: %w", name, err)
 			}
 		}
@@ -3036,8 +3048,8 @@ func resolvePresets(name string, labels map[string]string, spec *v1.PodSpec, pre
 
 // applyPresetWithIncludes applies the preset and, recursively, all presets it includes.
 // chain holds the label pairs of the include path leading here and is used to detect cycles.
-func applyPresetWithIncludes(preset Preset, all []Preset, spec *v1.PodSpec, chain []string) error {
-	if err := applyPreset(preset, spec); err != nil {
+func applyPresetWithIncludes(preset Preset, all []Preset, spec, job *v1.PodSpec, log *logrus.Entry, chain []string) error {
+	if err := applyPreset(preset, spec, job, log.WithField("preset", labels.FormatLabels(preset.Labels))); err != nil {
 		return err
 	}
 	// Sort for deterministic application order.
@@ -3055,7 +3067,7 @@ func applyPresetWithIncludes(preset Preset, all []Preset, spec *v1.PodSpec, chai
 		if !ok {
 			return fmt.Errorf("included preset with label %q not found", pair)
 		}
-		if err := applyPresetWithIncludes(included, all, spec, append(slices.Clone(chain), pair)); err != nil {
+		if err := applyPresetWithIncludes(included, all, spec, job, log, append(slices.Clone(chain), pair)); err != nil {
 			return err
 		}
 	}
@@ -3494,14 +3506,14 @@ func StringsToOrgRepos(vs []string) []OrgRepo {
 func (pc *ProwConfig) mergeFrom(additional *ProwConfig) error {
 	emptyReference := &ProwConfig{
 		BranchProtection:     additional.BranchProtection,
-		Tide:                 Tide{TideGitHubConfig: TideGitHubConfig{MergeType: additional.Tide.MergeType, Queries: additional.Tide.Queries, ContextOptions: additional.Tide.ContextOptions}},
+		Tide:                 Tide{TideGitHubConfig: TideGitHubConfig{MergeType: additional.Tide.MergeType, Queries: additional.Tide.Queries, QueryPresets: additional.Tide.QueryPresets, ContextOptions: additional.Tide.ContextOptions}},
 		SlackReporterConfigs: additional.SlackReporterConfigs,
 		Plank:                Plank{JobQueueCapacities: additional.Plank.JobQueueCapacities},
 	}
 
 	var errs []error
 	if diff := cmp.Diff(additional, emptyReference, DefaultDiffOpts...); diff != "" {
-		errs = append(errs, fmt.Errorf("only 'branch-protection', 'slack_reporter_configs', 'tide.merge_method', 'tide.queries', 'tide.context_options' and 'plank.job_queue_capacities' may be set via additional config, all other fields have no merging logic yet. Diff: %s", diff))
+		errs = append(errs, fmt.Errorf("only 'branch-protection', 'slack_reporter_configs', 'tide.merge_method', 'tide.queries', 'tide.query_presets', 'tide.context_options' and 'plank.job_queue_capacities' may be set via additional config, all other fields have no merging logic yet. Diff: %s", diff))
 	}
 	if err := pc.BranchProtection.merge(&additional.BranchProtection); err != nil {
 		errs = append(errs, fmt.Errorf("failed to merge branch protection config: %w", err))
@@ -3552,15 +3564,19 @@ func ContextDescriptionWithBaseSha(humanReadable, baseSHA string) string {
 // valid sha was found.
 func BaseSHAFromContextDescription(description string) string {
 	split := strings.Split(description, contextDescriptionBaseSHADelimiter)
-	// SHA1s are always 40 digits long.
-	if len(split) != 2 || len(split[1]) != 40 {
+	if len(split) != 2 || !isFullSHA(split[1]) {
 		// Fallback to deprecated one if available.
-		if split = strings.Split(description, contextDescriptionBaseSHADelimiterDeprecated); len(split) == 2 && len(split[1]) == 40 {
+		if split = strings.Split(description, contextDescriptionBaseSHADelimiterDeprecated); len(split) == 2 && isFullSHA(split[1]) {
 			return split[1]
 		}
 		return ""
 	}
 	return split[1]
+}
+
+// isFullSHA reports whether s has the length of a SHA-1 or SHA-256 object name.
+func isFullSHA(s string) bool {
+	return len(s) == 40 || len(s) == 64
 }
 
 const (
