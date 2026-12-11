@@ -427,7 +427,13 @@ func TestResolveImageOrVersionArm64Companion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to create image client: %v", err)
 	}
-	m := &jobManager{imageClient: imageClient}
+	m := &jobManager{
+		imageClient: imageClient,
+		httpClient: releaseControllerClient(map[string][]string{
+			"5.1.0-0.nightly-arm64": {"5.1.0-0.nightly-arm64-2026-01-01-000000"},
+			"5.1.0-0.nightly":       {"5.1.0-0.nightly-2026-01-01-000000"},
+		}, http.StatusOK),
+	}
 
 	tests := []struct {
 		input           string
@@ -506,11 +512,10 @@ func newImageStreamWithTags(tagNames ...string) *imagev1.ImageStream {
 func TestFindNewestImageSpecTagWithStream(t *testing.T) {
 	t.Parallel()
 
-	apiResponse := map[string][]string{
+	accepted := map[string][]string{
 		"5.1.0-0.nightly":  {"5.1.0-0.nightly-2026-12-01-004249", "5.1.0-0.nightly-2026-11-27-061005", "5.1.0-0.nightly-2026-11-26-014155"},
 		"4.22.0-0.nightly": {"4.22.0-0.nightly-2026-11-30-135038", "4.22.0-0.nightly-2026-11-29-200116", "4.22.0-0.nightly-2026-11-29-100628"},
 	}
-	client := releaseControllerClient(apiResponse, http.StatusOK)
 	is := newImageStreamWithTags(
 		"5.1.0-0.nightly-2026-12-01-004249",
 		"5.1.0-0.nightly-2026-11-27-061005",
@@ -522,9 +527,7 @@ func TestFindNewestImageSpecTagWithStream(t *testing.T) {
 
 	t.Run("returns newest accepted tag", func(t *testing.T) {
 		t.Parallel()
-		m := &jobManager{httpClient: client}
-
-		tag := m.findNewestImageSpecTagWithStream(is, "5.1.0-0.nightly", "amd64")
+		tag := findNewestImageSpecTagWithStream(accepted, is, "5.1.0-0.nightly")
 		if tag == nil {
 			t.Fatal("expected non-nil tag")
 		}
@@ -535,21 +538,17 @@ func TestFindNewestImageSpecTagWithStream(t *testing.T) {
 
 	t.Run("returns nil when stream not in API response", func(t *testing.T) {
 		t.Parallel()
-		m := &jobManager{httpClient: client}
-
-		tag := m.findNewestImageSpecTagWithStream(is, "4.18.0-0.nightly", "amd64")
+		tag := findNewestImageSpecTagWithStream(accepted, is, "4.18.0-0.nightly")
 		if tag != nil {
 			t.Fatalf("expected nil tag, got %q", tag.Name)
 		}
 	})
 
-	t.Run("returns nil on API error", func(t *testing.T) {
+	t.Run("returns nil when accepted is nil", func(t *testing.T) {
 		t.Parallel()
-		m := &jobManager{httpClient: releaseControllerClient(nil, http.StatusInternalServerError)}
-
-		tag := m.findNewestImageSpecTagWithStream(is, "5.1.0-0.nightly", "amd64")
+		tag := findNewestImageSpecTagWithStream(nil, is, "5.1.0-0.nightly")
 		if tag != nil {
-			t.Fatalf("expected nil tag on API error, got %q", tag.Name)
+			t.Fatalf("expected nil tag, got %q", tag.Name)
 		}
 	})
 }
@@ -557,20 +556,17 @@ func TestFindNewestImageSpecTagWithStream(t *testing.T) {
 func TestFindNewestStableImageSpecTagBySemanticMajor(t *testing.T) {
 	t.Parallel()
 
-	apiResponse := map[string][]string{
+	accepted := map[string][]string{
 		"4-stable":       {"4.22.24", "4.22.23", "4.22.22", "4.21.12", "4.20.15", "4.19.8"},
 		"4-stable-arm64": {"4.22.24", "4.22.23"},
 		"5-stable":       {"5.0.3", "5.0.2", "5.0.1"},
 		"5-stable-multi": {"5.0.3", "5.0.2"},
 	}
-	client := releaseControllerClient(apiResponse, http.StatusOK)
 	is := newImageStreamWithTags("4.19.8", "4.20.15", "4.21.12", "4.22.22", "4.22.23", "4.22.24", "5.0.1", "5.0.2", "5.0.3")
 
 	t.Run("picks highest semver matching major.minor", func(t *testing.T) {
 		t.Parallel()
-		m := &jobManager{httpClient: client}
-
-		tag := m.findNewestStableImageSpecTagBySemanticMajor(is, "5.0", "amd64")
+		tag := findNewestStableImageSpecTagBySemanticMajor(accepted, is, "5.0", "amd64")
 		if tag == nil {
 			t.Fatal("expected non-nil tag")
 		}
@@ -581,29 +577,23 @@ func TestFindNewestStableImageSpecTagBySemanticMajor(t *testing.T) {
 
 	t.Run("returns nil when no tags match major.minor", func(t *testing.T) {
 		t.Parallel()
-		m := &jobManager{httpClient: client}
-
-		tag := m.findNewestStableImageSpecTagBySemanticMajor(is, "4.11", "amd64")
+		tag := findNewestStableImageSpecTagBySemanticMajor(accepted, is, "4.11", "amd64")
 		if tag != nil {
 			t.Fatalf("expected nil tag, got %q", tag.Name)
 		}
 	})
 
-	t.Run("returns nil on API error", func(t *testing.T) {
+	t.Run("returns nil when accepted is nil", func(t *testing.T) {
 		t.Parallel()
-		m := &jobManager{httpClient: releaseControllerClient(nil, http.StatusInternalServerError)}
-
-		tag := m.findNewestStableImageSpecTagBySemanticMajor(is, "4.22", "amd64")
+		tag := findNewestStableImageSpecTagBySemanticMajor(nil, is, "4.22", "amd64")
 		if tag != nil {
-			t.Fatalf("expected nil tag on API error, got %q", tag.Name)
+			t.Fatalf("expected nil tag, got %q", tag.Name)
 		}
 	})
 
 	t.Run("uses correct stream name for arm64", func(t *testing.T) {
 		t.Parallel()
-		m := &jobManager{httpClient: client}
-
-		tag := m.findNewestStableImageSpecTagBySemanticMajor(is, "4.22", "arm64")
+		tag := findNewestStableImageSpecTagBySemanticMajor(accepted, is, "4.22", "arm64")
 		if tag == nil {
 			t.Fatal("expected non-nil tag for arm64")
 		}
@@ -614,9 +604,7 @@ func TestFindNewestStableImageSpecTagBySemanticMajor(t *testing.T) {
 
 	t.Run("uses correct stream name for multi", func(t *testing.T) {
 		t.Parallel()
-		m := &jobManager{httpClient: client}
-
-		tag := m.findNewestStableImageSpecTagBySemanticMajor(is, "5.0", "multi")
+		tag := findNewestStableImageSpecTagBySemanticMajor(accepted, is, "5.0", "multi")
 		if tag == nil {
 			t.Fatal("expected non-nil tag for multi")
 		}
@@ -627,9 +615,7 @@ func TestFindNewestStableImageSpecTagBySemanticMajor(t *testing.T) {
 
 	t.Run("returns nil for invalid major.minor", func(t *testing.T) {
 		t.Parallel()
-		m := &jobManager{httpClient: client}
-
-		tag := m.findNewestStableImageSpecTagBySemanticMajor(is, "not-a-version", "amd64")
+		tag := findNewestStableImageSpecTagBySemanticMajor(accepted, is, "not-a-version", "amd64")
 		if tag != nil {
 			t.Fatalf("expected nil tag for invalid version, got %q", tag.Name)
 		}
