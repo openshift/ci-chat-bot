@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"net/http"
 	"net/url"
 	"sync"
 	"time"
@@ -369,6 +370,8 @@ type jobManager struct {
 
 	// Organizational data service for group membership validation
 	orgDataService OrgDataService
+
+	httpClient *http.Client
 }
 
 // JobRequest keeps information about the request a user made to create

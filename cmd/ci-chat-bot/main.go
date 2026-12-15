@@ -425,6 +425,8 @@ func run() error {
 
 	prowjobInformerFactory.Start(ctx.Done())
 
+	httpClient := &http.Client{Timeout: 60 * time.Second}
+
 	jobManager := manager.NewJobManager(
 		configAgent,
 		resolver,
@@ -451,6 +453,7 @@ func run() error {
 		dpcrCoreClient,
 		gcpAccessManager,
 		orgDataService,
+		httpClient,
 	)
 
 	klog.Infof("Waiting for caches to sync")
@@ -461,7 +464,6 @@ func run() error {
 	}
 
 	bot := slack.NewBot(botToken, botSigningSecret, opt.GracePeriod, opt.Port, &workflows)
-	httpClient := &http.Client{Timeout: 60 * time.Second}
 	Start(bot, jobManager, httpClient, health, opt.InstrumentationOptions, clusterBotMetrics, commandUsageMetrics)
 
 	return nil
